@@ -1,14 +1,88 @@
-name: CentOS 7 RV64 Toolchains
+name: ManyLinux RV64 Toolchains
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish the four packages to GitHub Releases after a successful build
+        type: boolean
+        default: true
+      release_tag:
+        description: Git tag (defaults to manylinux-<run_id>; must not already exist)
+        type: string
+      release_title:
+        description: Release title (defaults to ManyLinux RV64 Toolchains <run_id>)
+        type: string
 
 jobs:
   build-centos7:
     uses: ./.github/workflows/build-container-reusable.yaml
     with:
       image: ghcr.io/${{ github.repository }}/centos7-builder:latest
-      image-os: centos7
+      image-os: manylinux-x86_64
       mode: '["linux","newlib"]'
       target: '["rv64gc-lp64d"]'
       compiler: '["gcc"]'
+
+  build-llvm:
+    needs: build-centos7
+    uses: ./.github/workflows/build-container-reusable.yaml
+    with:
+      image: ghcr.io/${{ github.repository }}/centos7-builder:latest
+      image-os: manylinux-x86_64
+      mode: '["linux","newlib"]'
+      target: '["rv64gc-lp64d"]'
+      compiler: '["llvm"]'
+      use-prebuilt-gnu: true
+
+  publish:
+    needs: [build-centos7, build-llvm]
+    if: inputs.publish_release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Collect ManyLinux packages
+        uses: actions/download-artifact@v8
+        with:
+          pattern: 'riscv64-*-manylinux-x86_64'
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish ManyLinux release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_TITLE: ${{ inputs.release_title }}
+        run: |
+          tag=${RELEASE_TAG:-manylinux-${GITHUB_RUN_ID}}
+          title=${RELEASE_TITLE:-ManyLinux RV64 Toolchains ${GITHUB_RUN_ID}}
+          git check-ref-format "refs/tags/$tag"
+          if git ls-remote --exit-code origin "refs/tags/$tag"; then
+            echo "::error::Release tag already exists: $tag"
+            exit 1
+          else
+            status=$?
+            if [[ "$status" != 2 ]]; then
+              exit "$status"
+            fi
+          fi
+
+          packages=()
+          for libc in glibc newlib; do
+            for compiler in gcc llvm; do
+              package="release-assets/riscv64-$libc-$compiler-manylinux-x86_64.tar.xz"
+              if [[ ! -s "$package" ]]; then
+                echo "::error::Missing or empty package: $package"
+                exit 1
+              fi
+              packages+=("$package")
+            done
+          done
+
+          gh release create --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$title" --latest=false \
+            --notes "Built from $GITHUB_SHA in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID." \
+            -- "$tag" "${packages[@]}"

@@ -23,9 +23,7 @@ on:
         required: true
       image-os:
         description: >-
-          OS label used in artifact names (e.g. centos7). Occupies the same
-          position as the runner label in build-reusable.yaml so artifacts land
-          in the same release.
+          Host platform label used in artifact names (e.g. manylinux-x86_64).
         type: string
         required: true
       mode:
@@ -174,6 +172,7 @@ jobs:
           if [[ "${{ matrix.target }}" == *"32"* ]]; then BITS=32; else BITS=64; fi
           case "${{ matrix.mode }}" in
             "linux")    MODE="glibc";;
+            "newlib")   MODE="newlib";;
             "musl")     MODE="musl";;
             "uclibc")   MODE="uclibc-ng";;
             "picolibc") MODE="elf-picolibc";;
@@ -183,10 +182,10 @@ jobs:
           if [ -n "${{ inputs.artifact-name }}" ]; then
             SUFFIX="-${{ inputs.artifact-name }}"
           fi
-          BASE="riscv$BITS-$MODE-${{ inputs.image-os }}-${{ matrix.compiler }}"
+          BASE="riscv$BITS-$MODE-${{ matrix.compiler }}-${{ inputs.image-os }}"
           echo "TOOLCHAIN_NAME=${BASE}${SUFFIX}" >> $GITHUB_OUTPUT
           echo "TOOLCHAIN_NAME_STRIPPED=${BASE}-stripped${SUFFIX}" >> $GITHUB_OUTPUT
-          echo "GNU_NAME=riscv$BITS-$MODE-${{ inputs.image-os }}-gcc${SUFFIX}" >> $GITHUB_OUTPUT
+          echo "GNU_NAME=riscv$BITS-$MODE-gcc-${{ inputs.image-os }}${SUFFIX}" >> $GITHUB_OUTPUT
 
       - name: Remove unneeded frameworks to recover disk space
         run: sudo ./.github/cleanup-rootfs.sh
@@ -220,9 +219,9 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-v1-${{ inputs.image-os }}-${{ github.run_id }}
+          key: ccache-v2-${{ inputs.image-os }}-${{ matrix.compiler }}-${{ matrix.mode }}-${{ matrix.target }}-${{ github.run_id }}
           restore-keys: |
-            ccache-v1-${{ inputs.image-os }}-
+            ccache-v2-${{ inputs.image-os }}-${{ matrix.compiler }}-${{ matrix.mode }}-${{ matrix.target }}-
 
       - name: Load submodule cache
         uses: actions/cache/restore@v5
@@ -276,6 +275,8 @@ jobs:
           ./.github/docker/centos7/in-container.sh \
             'make -j $(nproc) \
                FLANG_PARALLEL_COMPILE_JOBS=$(( ($(nproc) + 1) / 2 )) \
+               LLVM_PARALLEL_LINK_JOBS=$(( ($(nproc) + 1) / 2 )) \
+               LLVM_EXTRA_CONFIGURE_FLAGS=-DLLVM_CCACHE_BUILD=ON \
                -o stamps/build-gcc-${{ matrix.mode }}-stage2 \
                stamps/build-llvm-${{ matrix.mode }}'
 
@@ -288,13 +289,12 @@ jobs:
           always()
           && !cancelled()
           && github.event_name != 'pull_request'
-          && matrix.mode == 'linux'
           && matrix.target == 'rv64gc-lp64d'
-          && matrix.compiler == 'gcc'
+          && (matrix.mode == 'linux' || matrix.mode == 'newlib')
         uses: actions/cache/save@v5
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-v1-${{ inputs.image-os }}-${{ github.run_id }}
+          key: ccache-v2-${{ inputs.image-os }}-${{ matrix.compiler }}-${{ matrix.mode }}-${{ matrix.target }}-${{ github.run_id }}
 
       - name: Remove build trees before packaging
         run: rm -rf build-* stamps install-host-gcc install-newlib-nano
@@ -320,6 +320,14 @@ jobs:
               "$cc" -c /tmp/t.c -o /tmp/t.o
               file /tmp/t.o
             done
+            if [ "${{ matrix.compiler }}" = llvm ]; then
+              "$PREFIX/bin/clang" --version
+              "$PREFIX/bin/ld.lld" --version
+              printf "int main(void){return 0;}\n" > /tmp/t.c
+              "$PREFIX/bin/clang" --print-target-triple
+              "$PREFIX/bin/clang" -c /tmp/t.c -o /tmp/t.o
+              file /tmp/t.o
+            fi
           '
 
       - name: Tarball unstripped
@@ -331,6 +339,7 @@ jobs:
           mv riscv.tar.xz ${{ steps.names.outputs.TOOLCHAIN_NAME }}.tar.xz
 
       - name: Strip binaries
+        if: ${{ inputs.strip == 'stripped' || inputs.strip == 'both' }}
         run: |
           find /mnt/riscv -type f -exec sh -c \
             'file "$1" | grep -q "ELF" && strip "$1"' _ {} \;
