@@ -6,11 +6,15 @@ on:
 env:
   REGISTRY: ghcr.io
 
+concurrency:
+  group: centos7-builder-${{ github.ref }}
+
 jobs:
   build-docker-image:
     name: Build and push CentOS 7 builder image
     runs-on: ubuntu-latest
     permissions:
+      actions: write
       contents: read
       packages: write
     steps:
@@ -19,12 +23,39 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+      - name: Compute GCC checkpoint key
+        id: checkpoint
+        run: |
+          fingerprint=$(
+            {
+              sed '/^FROM gcc-bootstrap AS builder$/,$d' .github/docker/centos7/Dockerfile
+              cat .github/docker/centos7/Centos-7.repo
+            } | sha256sum | cut -d ' ' -f 1
+          )
+          echo "key=centos7-gcc-bootstrap-v1-${GITHUB_REF}-${fingerprint}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore GCC checkpoint
+        id: restore
+        uses: actions/cache/restore@v5
         with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/centos7-gcc-cache
+          key: ${{ steps.checkpoint.outputs.key }}
+
+      - name: Build GCC checkpoint
+        if: steps.restore.outputs.cache-hit != 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .github/docker/centos7
+          target: gcc-bootstrap
+          cache-from: type=gha
+          cache-to: type=local,dest=${{ runner.temp }}/centos7-gcc-cache,mode=min
+
+      - name: Save GCC checkpoint before building remaining layers
+        if: steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/centos7-gcc-cache
+          key: ${{ steps.checkpoint.outputs.key }}
 
       - name: Generate Docker metadata
         id: meta
@@ -36,31 +67,66 @@ jobs:
             type=sha,prefix={{branch}}-
             type=ref,event=pr
 
-      - name: Build and push Docker image
+      - name: Build Docker image
         uses: docker/build-push-action@v7
         with:
           context: .github/docker/centos7
-          push: true
+          load: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: |
+            type=local,src=${{ runner.temp }}/centos7-gcc-cache
+            type=gha
+          cache-to: type=gha,mode=max,ignore-error=true
 
       - name: Smoke-test the image
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
-          IMAGE=$(echo "${{ steps.meta.outputs.tags }}" | head -n1)
-          docker pull "${IMAGE}"
-          docker run --rm "${IMAGE}" bash -c "
-            gcc --version | head -1
-            make --version | head -1
+          image=${IMAGE_TAGS%%$'\n'*}
+          docker run --rm "$image" bash -ec '
+            test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
+            gcc --version
+            make --version
             git --version
             python3 --version
-            cmake --version | head -1
+            cmake --version
             ninja --version
-            ccache --version | head -1
-          "
+            ccache --version
+          '
+          docker image inspect "$image" --format '{{.Size}} bytes'
 
-      - name: Report image size
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push tested image
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
-          IMAGE=$(echo "${{ steps.meta.outputs.tags }}" | head -n1)
-          docker images "${IMAGE}" --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}"
+          while IFS= read -r image; do
+            for attempt in 1 2 3; do
+              if docker push "$image"; then
+                break
+              fi
+              if [[ "$attempt" == 3 ]]; then
+                exit 1
+              fi
+              sleep "$((attempt * 5))"
+            done
+          done <<< "$IMAGE_TAGS"
+
+      - name: Delete GCC checkpoint after successful push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: ${{ steps.checkpoint.outputs.key }}
+        run: |
+          cache_ids=$(gh cache list --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" \
+            --key "$CACHE_KEY" --json id,key \
+            --jq '.[] | select(.key == env.CACHE_KEY) | .id')
+          for cache_id in $cache_ids; do
+            gh cache delete "$cache_id" --repo "$GITHUB_REPOSITORY"
+          done

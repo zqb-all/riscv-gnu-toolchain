@@ -1,4 +1,4 @@
-FROM centos:centos7
+FROM centos:centos7 AS gcc-bootstrap
 
 LABEL maintainer="riscv-gnu-toolchain"
 LABEL description="Build environment for RISC-V GNU toolchain on CentOS 7 (glibc 2.17)"
@@ -38,11 +38,11 @@ RUN cd /tmp && \
     cd /tmp && rm -rf gcc-11.5.0* && \
     gcc --version
 
-# Layer 3 — remaining tools; edit freely without invalidating layer 2.
+FROM gcc-bootstrap AS builder
 
 # GNU Make 4.3 — CentOS 7 ships 3.82, which some sub-projects reject.
 RUN cd /tmp && \
-    wget -q https://mirrors.aliyun.com/gnu/make/make-4.3.tar.gz && \
+    wget -nv --tries=3 --timeout=30 https://mirrors.aliyun.com/gnu/make/make-4.3.tar.gz && \
     tar -xf make-4.3.tar.gz && \
     cd make-4.3 && \
     ./configure --prefix=/usr/local/make && \
@@ -54,7 +54,10 @@ RUN cd /tmp && \
 
 # Git 2.25 — CentOS 7 ships 1.8, which cannot clone some submodules.
 RUN cd /tmp && \
-    wget -q https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.25.0.tar.xz && \
+    (wget -nv --tries=3 --timeout=30 -O git-2.25.0.tar.xz \
+        https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.25.0.tar.xz || \
+     wget -nv --tries=3 --timeout=30 -O git-2.25.0.tar.xz \
+        https://cdn.kernel.org/pub/software/scm/git/git-2.25.0.tar.xz) && \
     tar -xf git-2.25.0.tar.xz && \
     cd git-2.25.0 && \
     make prefix=/usr -j$(nproc) install && \
@@ -66,7 +69,7 @@ RUN cd /tmp && \
 # /usr/local/lib must be registered so the dynamic loader finds the .so.
 RUN yum -y install libffi-devel bzip2-devel && \
     cd /tmp && \
-    wget -q https://mirrors.aliyun.com/python-release/source/Python-3.8.1.tgz && \
+    wget -nv --tries=3 --timeout=30 https://mirrors.aliyun.com/python-release/source/Python-3.8.1.tgz && \
     tar -xzf Python-3.8.1.tgz && \
     cd Python-3.8.1 && \
     CFLAGS=-fPIC ./configure --enable-optimizations --enable-shared && \
@@ -78,7 +81,7 @@ RUN yum -y install libffi-devel bzip2-devel && \
 
 # CMake 3.23 — required by the LLVM build and by ccache.
 RUN cd /tmp && \
-    wget -q https://cmake.org/files/v3.23/cmake-3.23.0.tar.gz && \
+    wget -nv --tries=3 --timeout=30 https://cmake.org/files/v3.23/cmake-3.23.0.tar.gz && \
     tar -xzf cmake-3.23.0.tar.gz && \
     cd cmake-3.23.0 && \
     ./bootstrap --parallel=$(nproc) && \
@@ -128,7 +131,7 @@ RUN yum -y install tk tk-devel tcl tcl-devel dejagnu && \
 
 # Automake 1.14 — some sub-projects pin this exact version.
 RUN cd /tmp && \
-    wget -q https://ftp.gnu.org/gnu/automake/automake-1.14.tar.gz && \
+    wget -nv --tries=3 --timeout=30 https://ftp.gnu.org/gnu/automake/automake-1.14.tar.gz && \
     tar xzf automake-1.14.tar.gz && \
     cd automake-1.14 && \
     ./configure && \
@@ -139,7 +142,7 @@ RUN cd /tmp && \
     automake --version | head -1
 
 RUN cd /tmp && \
-    wget -q https://ftp.gnu.org/gnu/libtool/libtool-2.4.6.tar.gz && \
+    wget -nv --tries=3 --timeout=30 https://ftp.gnu.org/gnu/libtool/libtool-2.4.6.tar.gz && \
     tar -zxf libtool-2.4.6.tar.gz && \
     cd libtool-2.4.6 && \
     ./configure --prefix=/usr && \
@@ -149,7 +152,7 @@ RUN cd /tmp && \
     libtool --version | head -1
 
 RUN cd /tmp && \
-    wget -q https://pkg-config.freedesktop.org/releases/pkg-config-0.29.2.tar.gz && \
+    wget -nv --tries=3 --timeout=30 https://pkg-config.freedesktop.org/releases/pkg-config-0.29.2.tar.gz && \
     tar -zxf pkg-config-0.29.2.tar.gz && \
     cd pkg-config-0.29.2 && \
     ./configure --with-internal-glib && \
@@ -163,7 +166,7 @@ RUN mkdir -p /usr/local/share/aclocal && \
 
 # ncurses 6.5 — GDB requires a modern ncurses for its TUI.
 RUN cd /tmp && \
-    wget -q https://ftp.gnu.org/gnu/ncurses/ncurses-6.5.tar.gz && \
+    wget -nv --tries=3 --timeout=30 https://ftp.gnu.org/gnu/ncurses/ncurses-6.5.tar.gz && \
     tar -zxf ncurses-6.5.tar.gz && \
     cd ncurses-6.5 && \
     CFLAGS="-fPIC" CXXFLAGS="-fPIC" ./configure \
@@ -177,7 +180,7 @@ RUN python3 -m pip install --no-cache-dir --upgrade pip && \
 
 # ccache — must come after CMake.
 RUN cd /tmp && \
-    wget -q https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2.tar.gz && \
+    wget -nv --tries=3 --timeout=30 https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2.tar.gz && \
     tar -xzf ccache-4.10.2.tar.gz && \
     cd ccache-4.10.2 && \
     mkdir build && cd build && \
@@ -196,21 +199,21 @@ RUN yum --disablerepo=epel -y install \
 # Host static archives are needed by --enable-host-static-libs. Install them
 # in GCC's default library search path; leave the system shared libraries intact.
 RUN cd /tmp && \
-    wget -q https://mirrors.aliyun.com/gnu/mpfr/mpfr-4.1.0.tar.gz && \
+    wget -nv --tries=3 --timeout=30 https://mirrors.aliyun.com/gnu/mpfr/mpfr-4.1.0.tar.gz && \
     tar -xzf mpfr-4.1.0.tar.gz && \
     cd mpfr-4.1.0 && \
     ./configure --prefix=/usr/local --libdir=/usr/lib64 \
         --enable-static --disable-shared && \
     make -j$(nproc) && make install && \
     cd /tmp && rm -rf mpfr-4.1.0* && \
-    wget -q https://mirrors.aliyun.com/gnu/mpc/mpc-1.2.1.tar.gz && \
+    wget -nv --tries=3 --timeout=30 https://mirrors.aliyun.com/gnu/mpc/mpc-1.2.1.tar.gz && \
     tar -xzf mpc-1.2.1.tar.gz && \
     cd mpc-1.2.1 && \
     ./configure --prefix=/usr/local --libdir=/usr/lib64 \
         --enable-static --disable-shared && \
     make -j$(nproc) && make install && \
     cd /tmp && rm -rf mpc-1.2.1* && \
-    wget -q https://libisl.sourceforge.io/isl-0.26.tar.bz2 && \
+    wget -nv --tries=3 --timeout=30 https://libisl.sourceforge.io/isl-0.26.tar.bz2 && \
     tar -xjf isl-0.26.tar.bz2 && \
     cd isl-0.26 && \
     ./configure --prefix=/usr/local --libdir=/usr/lib64 \
